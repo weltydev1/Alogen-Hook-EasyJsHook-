@@ -1,22 +1,12 @@
-/* alghook-console.js
-   Универсальная библиотека хуков для браузерной консоли:
-   - alghook.variable.*
-   - alghook.text / alghook.dom*
-   - alghook.search(...)
-   - подписки (subscribe), once, toggle, persist, link
-   - alghook.replace(...)
-   Используй в DevTools: вставил -> готово.
-*/
 (function(global){
   if (global.alghook) {
     console.warn('[alghook] already present — skipping re-init');
     return;
   }
 
-  // --- internal storage & helpers ---
-  const _store = new Map(); // internal values if not in window
-  const _watchers = new Map(); // path -> Set of callbacks
-  const _pollIntervals = new Map(); // path -> intervalId
+  const _store = new Map();
+  const _watchers = new Map();
+  const _pollIntervals = new Map();
   const DEFAULT_POLL_MS = 200;
   const PREFIX = 'alghook';
 
@@ -36,15 +26,13 @@
       }
       return JSON.stringify(v);
     } catch(e){
-      return toStr(v);
+      return toStr(e);
     }
   }
 
-  // --- watchers (polling for globals) ---
   function addWatcher(path, cb, opts={pollMs: DEFAULT_POLL_MS}) {
     if (!_watchers.has(path)) _watchers.set(path, new Set());
     _watchers.get(path).add(cb);
-    // start poll if not running
     if (!_pollIntervals.has(path)) {
       let last = safeJSON(readPath(path));
       const id = setInterval(() => {
@@ -53,7 +41,6 @@
         if (curJSON !== last) {
           const old = last;
           last = curJSON;
-          // notify
           const oldVal = (old === 'undefined' || old === 'null') ? undefined : JSON.parse(old);
           (Array.from(_watchers.get(path) || [])).forEach(fn => {
             try{ fn(cur, oldVal, path); } catch(e){ console.error('[alghook watch cb]', e); }
@@ -62,7 +49,6 @@
       }, opts.pollMs || DEFAULT_POLL_MS);
       _pollIntervals.set(path, id);
     }
-    // return unsubscribe
     return () => removeWatcher(path, cb);
   }
 
@@ -83,18 +69,12 @@
     _watchers.delete(path);
   }
 
-  // --- read / write helpers for "paths" ---
-  // path: 'variable.foo.bar' or 'window.some'
-  // For variable namespace we'll store in window if exists, otherwise in internal store
   function readPath(fullPath) {
-    // expected fullPath like 'variable.foo.bar' -> namespace 'variable', key 'foo.bar'
     const [ns, ...rest] = String(fullPath).split('.');
     const key = rest.join('.');
     if (ns === 'window' || ns === 'global') {
-      // direct window property access
       return key ? getByNamePath(window, key) : window;
     }
-    // default: variable namespace -> try window[key] first, then internal
     if (key) {
       const windowVal = getByNamePath(window, key);
       if (windowVal !== undefined) return windowVal;
@@ -113,7 +93,6 @@
       setByNamePath(window, key, value);
       return value;
     }
-    // try to set on window if already exists, else set to internal store with fullPath key
     if (key) {
       if (hasNamePath(window, key)) {
         setByNamePath(window, key, value);
@@ -166,25 +145,20 @@
     try { cur[last] = val; } catch(e){ console.warn('[alghook] cannot set', pathStr, e); }
   }
 
-  // --- variable proxy factory ---
   function makeVariableProxy(pathPrefix='variable') {
-    // handler returns proxies for property access variable.foo.bar
     const handler = {
       get(target, prop) {
         if (prop === 'inspect' || prop === 'toString') return () => `[alghook variable proxy ${pathPrefix}]`;
         if (prop === 'dump') return () => ({ store: Array.from(_store.entries()), watchers: Array.from(_watchers.keys()) });
         if (prop === 'search') return (q, opts) => search({query: q, scope:'window', ...opts});
         if (prop === Symbol.toPrimitive) return () => String(target);
-        // return sub-proxy for nested names
         const name = String(prop);
         return makeVarAccessor(`${pathPrefix}.${name}`);
       },
       set(target, prop, value) {
-        // allow alghook.variable.foo = val
         const full = `${pathPrefix}.${String(prop)}`;
         const old = readPath(full);
         const res = writePath(full, value);
-        // notify watchers
         notifyChange(full, res, old);
         return true;
       }
@@ -193,7 +167,6 @@
   }
 
   function makeVarAccessor(fullPath) {
-    // callable function proxy: call to set, call without args -> get
     const fn = function(v){
       if (arguments.length === 0) return readPath(fullPath);
       const old = readPath(fullPath);
@@ -201,7 +174,6 @@
       notifyChange(fullPath, res, old);
       return res;
     };
-    // meta methods
     fn.get = () => readPath(fullPath);
     fn.set = (v) => {
       const old = readPath(fullPath);
@@ -230,17 +202,14 @@
       return unsub;
     };
     fn.clear = () => { const old = readPath(fullPath); _store.delete(fullPath); notifyChange(fullPath, undefined, old); };
-    // allow nested property access: alghook.variable.foo.bar
     return new Proxy(fn, {
       get(target, prop){
         if (prop in target) return target[prop];
         if (typeof prop === 'symbol') return target[prop];
-        // nested: create accessor for fullPath + '.' + prop
         return makeVarAccessor(`${fullPath}.${String(prop)}`);
       },
       set(target, prop, value){
         if (prop in target) { target[prop] = value; return true; }
-        // set nested
         const newFull = `${fullPath}.${String(prop)}`;
         const old = readPath(newFull);
         const res = writePath(newFull, value);
@@ -254,16 +223,13 @@
   }
 
   function notifyChange(path, value, old){
-    // notify specific path watchers
     const s = _watchers.get(path);
     if (s) Array.from(s).forEach(cb => { try{ cb(value, old, path); } catch(e){ console.error(e); }});
-    // also notify namespace-level watchers (like 'variable')
     const ns = path.split('.')[0];
     const nsSet = _watchers.get(ns);
     if (nsSet) Array.from(nsSet).forEach(cb => { try{ cb({key: path.slice(ns.length+1), value, old}, path); } catch(e){ console.error(e); }});
   }
 
-  // --- DOM helpers & search ---
   function searchDOMByText(query, opts={regex:false, limit:200, includeHidden:false}) {
     const res = [];
     const qIsRegex = opts.regex && (query instanceof RegExp);
@@ -320,7 +286,6 @@
     }
   }
 
-  // --- window search ---
   function searchWindow(query, opts={byName:true, byValue:true, regex:false, limit:200}) {
     const results = [];
     const qIsRegex = opts.regex && (query instanceof RegExp);
@@ -356,9 +321,7 @@
     return results;
   }
 
-  // unified search
   function search(opts) {
-    // opts: { query, scope: 'both'|'dom'|'window', regex, selector, includeHidden }
     const o = Object.assign({ scope:'both', regex:false, limit:200, includeHidden:false }, opts || {});
     if (!o.query && !o.selector) return { error: 'no query or selector provided' };
     const out = { query: o.query, results: [] };
@@ -379,7 +342,6 @@
     return out;
   }
 
-  // --- replace function for text nodes ---
   function replaceTextInNode(node, find, replaceWith) {
     if (node.nodeType === Node.TEXT_NODE) {
       const text = node.textContent;
@@ -395,7 +357,6 @@
     return count;
   }
 
-  // unified replace
   function replace(opts) {
     const o = Object.assign({ scope: 'dom', find: '', replaceWith: '', regex: false, limit: Infinity }, opts || {});
     if (!o.find) {
@@ -464,9 +425,7 @@
     return { count: replacedCount, changed: replacedList };
   }
 
-
-  // --- DOM subscribe using MutationObserver ---
-  const _domObservers = new Map(); // key: selector -> {observer, callbacks}
+  const _domObservers = new Map();
   function domSubscribe(selectorOrElement, cb) {
     let selector;
     let el;
@@ -475,7 +434,6 @@
       el = document.querySelector(selector);
       if (!el) {
         console.warn('[alghook] domSubscribe: element not found for selector', selector);
-        // still create observer on body to catch future elements
         el = document.body;
       }
     } else if (selectorOrElement instanceof Element) {
@@ -497,7 +455,6 @@
       _domObservers.set(selector, { observer: obs, callbacks });
     }
     _domObservers.get(selector).callbacks.add(cb);
-    // return unsubscribe
     return () => {
       const rec = _domObservers.get(selector);
       if (!rec) return;
@@ -509,11 +466,8 @@
     };
   }
 
-  // --- link window variable and DOM element textContent ---
-  // alghook.link('variable.foo', 'h1.title')
   function link(pathOrName, selector, opts={syncFromDOM:false, syncToDOM:true}) {
     const fullPath = String(pathOrName).includes('.') ? pathOrName : `variable.${pathOrName}`;
-    // when var changes -> update DOM
     const updateDom = (val) => {
       const el = document.querySelector(selector);
       if (!el) return;
@@ -521,7 +475,6 @@
         try { el.textContent = toStr(val); } catch(e){ console.warn('[alghook.link] set DOM failed', e); }
       }
     };
-    // when DOM changes -> update var (if enabled)
     const updateVarFromDom = () => {
       if (!opts.syncFromDOM) return;
       const el = document.querySelector(selector);
@@ -533,17 +486,14 @@
     };
     const unsubVar = addWatcher(fullPath, (v)=> updateDom(v));
     const unsubDom = domSubscribe(selector, updateVarFromDom);
-    // initial sync
     const initial = readPath(fullPath);
     if (initial !== undefined && opts.syncToDOM) updateDom(initial);
     if (initial === undefined && opts.syncFromDOM) updateVarFromDom();
     return () => { if (unsubVar) unsubVar(); if (unsubDom) unsubDom(); };
   }
 
-  // --- persistence (simple) ---
   function persist(fullPath, optKey) {
     const key = optKey || `${PREFIX}:${fullPath}`;
-    // save initial
     try {
       const cur = readPath(fullPath);
       localStorage.setItem(key, safeJSON(cur));
@@ -567,26 +517,67 @@
     };
   }
 
-  // --- inspect util ---
   function inspect(obj) {
     try {
       return JSON.parse(JSON.stringify(obj));
     } catch(e) {
-      return toStr(obj);
+      return toStr(e);
     }
   }
 
-  // --- top-level API ---
+  function jshook(keyPath) {
+    if (typeof keyPath !== 'string' || !keyPath) return undefined;
+    try {
+      return getByNamePath(window, keyPath);
+    } catch (e) {
+      console.warn(`[alghook.jshook] failed to read path "${keyPath}":`, e);
+      return undefined;
+    }
+  }
+
+  async function internethook(url, opts={method:'GET', body:null, headers:{}}) {
+    const options = {
+      method: opts.method.toUpperCase(),
+      headers: opts.headers,
+    };
+    if (options.method === 'POST' || options.method === 'PUT' || options.method === 'PATCH') {
+      if (opts.body && typeof opts.body === 'object' && !options.headers['Content-Type']) {
+        options.headers['Content-Type'] = 'application/json';
+        options.body = JSON.stringify(opts.body);
+      } else if (opts.body) {
+        options.body = opts.body;
+      }
+    }
+    try {
+      const response = await fetch(url, options);
+      const isJson = response.headers.get('content-type')?.includes('application/json');
+      const data = isJson ? await response.json() : await response.text();
+      return {
+        ok: response.ok,
+        status: response.status,
+        statusText: response.statusText,
+        headers: Array.from(response.headers.entries()).reduce((acc, [key, value]) => ({...acc, [key]: value}), {}),
+        data: data
+      };
+    } catch (error) {
+      console.error('[alghook.internethook] fetch error:', error);
+      return {
+        ok: false,
+        status: 0,
+        statusText: 'Fetch Error',
+        data: error.message
+      };
+    }
+  }
+
   const alghook = {
     variable: makeVariableProxy('variable'),
-    // direct window access helper
     windowProxy: new Proxy({}, {
       get(_, prop) {
         return makeVarAccessor(`window.${String(prop)}`);
       }
     }),
 
-    // DOM helpers
     text(selector, newValue) {
       const el = document.querySelector(selector);
       if (!el) { console.warn('[alghook.text] not found', selector); return null; }
@@ -602,25 +593,23 @@
     },
     domSubscribe,
 
-    // search across window & dom
+    jshook,
+
+    internethook,
+
     search,
 
-    // find and replace
     replace,
 
-    // link variable <-> dom
     link,
 
-    // persistence
     persist,
 
-    // low level
     read: readPath,
     write: writePath,
     inspect,
     dump() { return { store: Array.from(_store.entries()).slice(0,200), watchers: Array.from(_watchers.keys()), domObservers: Array.from(_domObservers ? _domObservers.keys() : []) }; },
 
-    // helper: show quick usage
     help() {
       console.log('%calghook — quick help', 'font-weight:bold');
       console.log('alghook.variable.foo()             // get');
@@ -630,6 +619,9 @@
       console.log('alghook.variable.foo.subscribe(cb)// subscribe to changes (polling)');
       console.log("alghook.text('h1')                 // get text");
       console.log("alghook.text('h1','new')           // set text");
+      console.log("alghook.jshook('Simple.Id')        // get value from JS files (e.g. from window.Simple.Id)");
+      console.log("alghook.internethook('url')        // make GET request");
+      console.log("alghook.internethook('url', {method:'POST', body:{a:1}})");
       console.log("alghook.search({query:'x'})        // search window+DOM text");
       console.log("alghook.replace({find:'old', replaceWith:'new'}) // find and replace text");
       console.log("alghook.link('variable.title','h1') // sync var <-> DOM");
@@ -639,7 +631,6 @@
     }
   };
 
-  // expose
   Object.defineProperty(global, 'alghook', {
     value: alghook,
     writable: false,
@@ -647,7 +638,7 @@
     enumerable: true
   });
 
-  // auto quick message
   console.info('[alghook] ready — run alghook.help() for quick usage.');
 
 })(window);
+
